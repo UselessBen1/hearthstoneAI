@@ -1,0 +1,1217 @@
+﻿using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Runtime.CompilerServices;
+using System.Threading.Tasks;
+using HearthDb.Enums;
+using Hearthstone_Deck_Tracker.Controls.Overlay;
+using Hearthstone_Deck_Tracker.Hearthstone;
+using Hearthstone_Deck_Tracker.Utility.Analytics;
+using Hearthstone_Deck_Tracker.Utility.Logging;
+using static HearthDb.CardIds;
+using static Hearthstone_Deck_Tracker.BobsBuddy.BobsBuddyUtils;
+using BobsBuddy.Simulation;
+using Hearthstone_Deck_Tracker.Utility.RemoteData;
+using Hearthstone_Deck_Tracker.Utility.Extensions;
+using Entity = Hearthstone_Deck_Tracker.Hearthstone.Entities.Entity;
+using BobsBuddy;
+using BobsBuddy.Enchantments;
+using BobsBuddy.Utils;
+using BobsBuddyPlayer = BobsBuddy.Simulation.Player;
+
+namespace Hearthstone_Deck_Tracker.BobsBuddy
+{
+	internal class BobsBuddyInvoker
+	{
+		private const int Iterations = 10_000;
+		private const int StateChangeDelay = 500;
+		private const int MaxTime = 1_500;
+		private const int MaxTimeForComplexBoards = 3_000;
+		private const int MaxTimeForLeapfrogger = 5_000;
+		private const int MinimumSimulationsToReportSentry = 2500;
+		private const int LichKingDelay = 2000;
+
+		internal static int ThreadCount => Environment.ProcessorCount / 2;
+
+		private readonly GameV2 _game;
+		private readonly Random _rnd = new Random();
+
+		private static BobsBuddyPanel BobsBuddyDisplay => Core.Overlay.BobsBuddyDisplay;
+		private static bool ReportErrors
+		{
+			get
+			{
+				var verStr = Remote.Config.Data?.BobsBuddy?.SentryMinRequiredVersion ?? string.Empty;
+				if(Version.TryParse(verStr, out var requiredVersion))
+					return Helper.GetCurrentVersion() >= requiredVersion;
+				return false;
+			}
+		}
+
+		private Input? _input;
+		private int _turn;
+		private Entity? _attackingHero;
+		private Entity? _defendingHero;
+		public Entity? LastAttackingHero = null;
+		public int LastAttackingHeroAttack;
+
+		private List<Entity> _opponentHand = new();
+		private readonly Dictionary<Entity, Entity> _opponentHandMap = new();
+		private List<Entity> _opponentSecrets = new();
+
+		private static Guid _currentGameId;
+		private static readonly Dictionary<string, BobsBuddyInvoker> _instances = new Dictionary<string, BobsBuddyInvoker>();
+
+		private BobsBuddyPlayer DuosInputPlayer = new BobsBuddyPlayer(null);
+		private BobsBuddyPlayer DuosInputOpponent = new BobsBuddyPlayer(null);
+		private BobsBuddyPlayer? DuosInputPlayerTeammate;
+		private BobsBuddyPlayer? DuosInputOpponentTeammate;
+
+		public static BobsBuddyInvoker GetInstance(Guid gameId, int turn, bool createInstanceIfNoneFound = true)
+		{
+			if(_currentGameId != gameId)
+			{
+				Log.Debug("New GameId. Clearing instances...");
+				_instances.Clear();
+			}
+			_currentGameId = gameId;
+
+			var key = $"{gameId}_{turn}";
+
+			if(!_instances.TryGetValue(key, out var instance) && createInstanceIfNoneFound)
+			{
+				instance = new BobsBuddyInvoker(key);
+				_instances[key] = instance;
+			}
+			return instance;
+		}
+
+		public void DebugLog(string msg, [CallerMemberName] string memberName = "", [CallerFilePath] string sourceFilePath = "")
+		{
+			Log.Info(msg, memberName, sourceFilePath);
+		}
+
+		private readonly string _instanceKey;
+
+		private BobsBuddyInvoker(string key)
+		{
+			_game = Core.Game;
+			_instanceKey = key;
+		}
+
+
+		public Output? Output { get; private set; }
+
+		private bool DoNotReport { get; set; } = true;
+
+		public BobsBuddyErrorState ErrorState { get; private set; }
+
+		private BobsBuddyState _state;
+
+		public BobsBuddyState State
+		{
+			get => _state;
+			set
+			{
+				_state = value;
+				Core.Overlay.ChinaModuleVM.BobsBuddyState = value;
+				DebugLog($"New State: {value}");
+			}
+		}
+
+		public bool ShouldRun()
+		{
+			if(!Config.Instance.RunBobsBuddy)
+				return false;
+			if(Remote.Config.Data?.BobsBuddy?.Disabled ?? false)
+				return false;
+			if(ErrorState == BobsBuddyErrorState.None)
+			{
+				var verStr = Remote.Config.Data?.BobsBuddy?.MinRequiredVersion;
+				if(Version.TryParse(verStr, out var requiredVersion))
+				{
+					if(requiredVersion > Helper.GetCurrentVersion())
+					{
+						DebugLog($"Update to {requiredVersion} required. Not running simulations.");
+						ErrorState = BobsBuddyErrorState.UpdateRequired;
+						BobsBuddyDisplay.SetErrorState(BobsBuddyErrorState.UpdateRequired);
+					}
+				}
+			}
+			if(ErrorState == BobsBuddyErrorState.UpdateRequired)
+				return false;
+			return true;
+		}
+
+		public async void StartCombat()
+		{
+			_opponentHand = new();
+			_opponentSecrets = new();
+
+			try
+			{
+				if(!ShouldRun())
+					return;
+				DebugLog(_instanceKey);
+				if(_game.IsBattlegroundsDuosMatch)
+				{
+					SnapshotBoardState(_game.GetTurnNumber());
+
+					BobsBuddyDisplay.SetState(BobsBuddyState.WaitingForTeammates);
+					BobsBuddyDisplay.ResetText();
+
+					if(_input != null && (DuosInputPlayerTeammate == null || DuosInputOpponentTeammate == null))
+					{
+						DebugLog("Waiting Teammates. Exiting.");
+						return;
+					}
+				}
+				else if(State >= BobsBuddyState.Combat)
+				{
+					DebugLog($"{_instanceKey} already in {State} state. Exiting");
+					return;
+				} else
+					SnapshotBoardState(_game.GetTurnNumber());
+
+
+				State = BobsBuddyState.Combat;
+				DebugLog($"{_instanceKey} Waiting for state changes...");
+				await Task.Delay(StateChangeDelay);
+				if(State != BobsBuddyState.Combat)
+				{
+					DebugLog($"{_instanceKey} no longer in combat: State={State}. Exiting");
+					return;
+				}
+				DebugLog($"{_instanceKey} continuing...");
+
+				if(HasErrorState())
+					return;
+
+				DebugLog("Setting UI state to combat...");
+				BobsBuddyDisplay.SetState(BobsBuddyState.Combat);
+				BobsBuddyDisplay.ResetText();
+
+				if(_input != null &&
+				   (_input.Player.HeroPowers.Any(hp => hp.CardId == RebornRite && hp.IsActivated) ||
+				    _input.Opponent.HeroPowers.Any(hp => hp.CardId == RebornRite && hp.IsActivated))
+				   )
+					await Task.Delay(LichKingDelay);
+
+				await RunAndDisplaySimulationAsync();
+			}
+			catch(Exception e)
+			{
+				DebugLog(e.ToString());
+				Log.Error(e);
+				if(ReportErrors)
+					Sentry.CaptureBobsBuddyException(e, _input, _turn, _game.IsBattlegroundsDuosMatch);
+				return;
+			}
+		}
+
+		public async void MaybeRunDuosPartialCombat()
+		{
+			if(_input != null && !(DuosInputPlayerTeammate == null || DuosInputOpponentTeammate == null))
+			{
+				DebugLog("No need to run partial combat, all teammates found. Exiting.");
+				return;
+			}
+			try
+			{
+				if(!ShouldRun())
+					return;
+				DebugLog(_instanceKey);
+
+				if(HasErrorState())
+					return;
+
+				State = BobsBuddyState.CombatPartial;
+				DebugLog("Setting UI state to combat...");
+				BobsBuddyDisplay.SetState(BobsBuddyState.CombatPartial);
+				BobsBuddyDisplay.ResetText();
+
+				// Enforce input teammate to be null if teammate was not snapshot
+				if(_input != null && DuosInputPlayerTeammate == null)
+					_input.PlayerTeammate = null;
+				if(_input != null && DuosInputOpponentTeammate == null)
+					_input.OpponentTeammate = null;
+
+				await RunAndDisplaySimulationAsync();
+			}
+			catch(Exception e)
+			{
+				DebugLog(e.ToString());
+				Log.Error(e);
+				if(ReportErrors)
+					Sentry.CaptureBobsBuddyException(e, _input, _turn, isDuos: true);
+				return;
+			}
+		}
+
+		private async Task RunAndDisplaySimulationAsync()
+		{
+			DebugLog("Running simulation...");
+			BobsBuddyDisplay.HidePercentagesShowSpinners();
+			var result = await RunSimulation();
+			if(result == null || _input == null)
+			{
+				DebugLog("Simulation returned no result. Exiting.");
+				return;
+			}
+
+			if(result.simulationCount <= 500 && result.myExitCondition == Simulator.ExitConditions.Time)
+			{
+				DebugLog("Could not perform enough simulations. Displaying error state and exiting.");
+				ErrorState = BobsBuddyErrorState.NotEnoughData;
+				BobsBuddyDisplay.SetErrorState(BobsBuddyErrorState.NotEnoughData);
+			}
+			else if(State == BobsBuddyState.CombatPartial)
+			{
+				DebugLog("Displaying partial simulation results");
+				BobsBuddyDisplay.ShowPartialDuosSimulation(
+					result.winRate,
+					result.tieRate,
+					result.lossRate,
+					result.theirDeathRate,
+					result.myDeathRate,
+					result.damageResults.ToList(),
+					friendlyWon: DuosInputPlayerTeammate == null,
+					playerCanDie: _input.Player.Health <= _input.DamageCap,
+					opponentCanDie: _input.Opponent.Health <= _input.DamageCap
+				);
+			}
+			else
+			{
+				DebugLog("Displaying simulation results");
+				BobsBuddyDisplay.ShowCompletedSimulation(
+					result.winRate,
+					result.tieRate,
+					result.lossRate,
+					result.theirDeathRate,
+					result.myDeathRate,
+					result.damageResults.ToList()
+				);
+			}
+		}
+
+		public async Task StartShoppingAsync(bool isGameOver = false)
+		{
+			try
+			{
+				if(!ShouldRun())
+					return;
+				DebugLog(_instanceKey);
+				if(State == BobsBuddyState.Shopping || State == BobsBuddyState.ShoppingAfterPartial)
+				{
+					DebugLog($"{_instanceKey} already in shopping state. Exiting");
+					return;
+				}
+				var wasPreviousStateParcial = State == BobsBuddyState.CombatPartial;
+
+				if(isGameOver)
+				{
+					if(State != BobsBuddyState.Initial)
+					{
+						DebugLog("Setting UI state to GameOver");
+						State = wasPreviousStateParcial ? BobsBuddyState.GameOverAfterPartial : BobsBuddyState.GameOver;
+					}
+				}
+				else
+				{
+					DebugLog("Setting UI state to Shopping");
+					State = wasPreviousStateParcial ? BobsBuddyState.ShoppingAfterPartial : BobsBuddyState.Shopping;
+				}
+
+				if(HasErrorState())
+					return;
+
+				BobsBuddyDisplay.SetLastOutcome(GetLastCombatDamageDealt());
+				BobsBuddyDisplay.SetState(State);
+				ValidateSimulationResultAsync().Forget();
+			}
+			catch(Exception e)
+			{
+				DebugLog(e.ToString());
+				Log.Error(e);
+				if(ReportErrors)
+					Sentry.CaptureBobsBuddyException(e, _input, _turn, _game.IsBattlegroundsDuosMatch);
+				return;
+			}
+		}
+
+		private bool HasErrorState([CallerMemberName] string memberName = "", [CallerFilePath] string sourceFilePath = "")
+		{
+			if(ErrorState == BobsBuddyErrorState.None)
+				return false;
+			BobsBuddyDisplay.SetErrorState(ErrorState);
+			DebugLog($"ErrorState={ErrorState}");
+			return true;
+		}
+
+		private bool IsUnsupportedCard(Entity e) =>
+			e.Card.Id == NonCollectible.Neutral.ProfessorPutricide_Festergut1 || e.Card.Id == NonCollectible.Neutral.ProfessorPutricide_Festergut2
+			|| e.Card.Id == NonCollectible.Neutral.Sneed_PilotedWhirlOTron1 || e.Card.Id == NonCollectible.Neutral.Sneed_PilotedWhirlOTron2;
+
+
+		internal void UpdateAttackingEntities(Entity attacker, Entity defender)
+		{
+			if(!attacker.IsHero || !defender.IsHero)
+				return;
+			DebugLog($"Updating entities with attacker={attacker.Card.Name}, defender={defender.Card.Name}");
+			_defendingHero = defender;
+			_attackingHero = attacker;
+		}
+
+		private void SetupInputPlayer(
+			Simulator simulator,
+			Hearthstone.Player gamePlayer,
+			BobsBuddyPlayer inputPlayer,
+			Entity? playerEntity,
+			bool friendly
+			)
+		{
+			var playerGameHero = gamePlayer.Hero;
+
+			if(playerEntity == null)
+			{
+				throw new ArgumentException(friendly ? "Player" : "Opponent" + " Entity could not be found. Exiting.");
+			}
+
+			foreach(var entity in gamePlayer.Board)
+			{
+				if(string.IsNullOrWhiteSpace(entity.CardId))
+					continue;
+
+				if(!entity.Card.IsKnownCard)
+				{
+					ErrorState = BobsBuddyErrorState.UnknownCards;
+					throw new ArgumentException("Board has unknown cards. Exiting.");
+				}
+
+				// SupportedCards.VerifyCardIsSupported currently only works with TECH_LEVEL > 0.
+				if(entity.Card.Data != null && entity.IsMinion)
+				{
+					// Results other than "Supported" mean HDT has data about the card via dynamic CardDefs updates
+					// (otherwise we would have exited above), but BobsBuddy has not yet been updated.
+					var result = SupportedCards.VerifyCardIsSupported(entity.Card.Data);
+
+					// Unknown cards have two issues: 1) If they have effects they have not been implemented yet,
+					// and 2) even if they don't have effects, we would be unable to summon instances of the card
+					// with the correct stats during combat.
+					if(result == SupportedCards.Result.UnknownCard)
+					{
+						ErrorState = BobsBuddyErrorState.UnknownCards;
+						throw new ArgumentException("Board has unknown cards. Exiting.");
+					}
+
+					// For the most part we only care about text changes to cards if we previously had an implementation
+					// for a card. While there can in theory be edge cases where a card is changed in a way where the
+					// old text did not need an implementation, but the new text does, this seems very unlikely.
+					if(result == SupportedCards.Result.TextChanged && simulator.MinionFactory.HasImplementationFor(entity.CardId!))
+					{
+						ErrorState = BobsBuddyErrorState.UnknownCards;
+						throw new ArgumentException("Board has cards with changed text. Exiting.");
+					}
+				}
+
+				if(IsUnsupportedCard(entity))
+				{
+					ErrorState = BobsBuddyErrorState.UnsupportedCards;
+					throw new ArgumentException("Board has unsupported cards. Exiting.");
+				}
+			}
+
+			if(playerGameHero == null)
+			{
+				throw new ArgumentException("Hero(es) could not be found. Exiting.");
+			}
+
+
+			if(!friendly && inputPlayer.Health <= 0)
+			{
+				inputPlayer.Health = 1000;
+			}
+
+			inputPlayer.Health = playerGameHero.Health + playerGameHero.GetTag(GameTag.ARMOR);
+			inputPlayer.DamageTaken = playerGameHero.GetTag(GameTag.DAMAGE);
+			inputPlayer.Tier = playerGameHero.GetTag(GameTag.PLAYER_TECH_LEVEL);
+
+			var playerHeroPowers = gamePlayer.Board.Where(x => x.IsHeroPower).Take(2).ToList();
+			foreach(var heroPower in playerHeroPowers)
+			{
+				var pHpData = heroPower?.GetTag(GameTag.TAG_SCRIPT_DATA_NUM_1) ?? 0;
+				var pHpData2 = heroPower?.GetTag(GameTag.TAG_SCRIPT_DATA_NUM_2) ?? 0;
+				var pHpData3 = heroPower?.GetTag(GameTag.TAG_SCRIPT_DATA_NUM_3) ?? 0;
+				Minion? pHpAttachedMinion = null;
+
+				if(heroPower?.CardId == NonCollectible.Neutral.TeronGorefiend_RapidReanimation)
+				{
+					var minionsInPlay = gamePlayer.Board.Where(e => e.IsMinion && e.IsControlledBy(gamePlayer.Id)).Select(x => x.Id);
+					var attachedToEntityId = gamePlayer.PlayerEntities
+						.Where(x => x.CardId == NonCollectible.Neutral.TeronGorefiend_ImpendingDeath && (!friendly || (x.IsInPlay && friendly)))
+						.Select(x => x.GetTag(GameTag.ATTACHED))
+						.FirstOrDefault(x => minionsInPlay.Any(y => y == x));
+					if(attachedToEntityId > 0)
+						pHpData = attachedToEntityId;
+				}
+
+				if(heroPower?.CardId == NonCollectible.Neutral.FlobbidinousFloop_GloriousGloop)
+				{
+					var minionsInPlay = gamePlayer.Board.Where(e => e.IsMinion && e.IsControlledBy(gamePlayer.Id)).Select(x => x.Id);
+					var attachedToEntityId = gamePlayer.PlayerEntities
+						.Where(x => x.CardId == NonCollectible.Neutral.FlobbidinousFloop_InTheGloop && (!friendly || (x.IsInPlay && friendly)))
+						.Select(x => x.GetTag(GameTag.ATTACHED))
+						.FirstOrDefault(x => minionsInPlay.Any(y => y == x));
+					if(attachedToEntityId > 0)
+						pHpData = attachedToEntityId;
+				}
+
+				if(heroPower?.CardId == NonCollectible.Neutral.TavishStormpike_LockAndLoad)
+				{
+					var attachedEntityId = heroPower.GetTag(GameTag.TAG_SCRIPT_DATA_ENT_1);
+					var attachedEntity = gamePlayer.SetAside.FirstOrDefault(e => e.Id == attachedEntityId);
+
+					if(attachedEntity != null)
+					{
+						pHpAttachedMinion = GetMinionFromEntity(simulator, friendly, attachedEntity,
+							GetAttachedEntities(attachedEntityId));
+					}
+				}
+
+				inputPlayer.AddHeroPower(heroPower?.CardId ?? "", friendly, WasHeroPowerActivated(heroPower), pHpData, pHpData2, pHpData3, pHpAttachedMinion);
+			}
+
+			foreach(var quest in gamePlayer.Quests)
+			{
+				var rewardDbfId = quest.GetTag(GameTag.QUEST_REWARD_DATABASE_ID);
+				var reward = Database.GetCardFromDbfId(rewardDbfId, false);
+				inputPlayer.Quests.Add(new QuestData()
+				{
+					QuestProgress = quest.GetTag(GameTag.QUEST_PROGRESS),
+					QuestProgressTotal = quest.GetTag(GameTag.QUEST_PROGRESS_TOTAL),
+					QuestCardId = quest.CardId ?? "",
+					RewardCardId = reward?.Id ?? ""
+				});
+			}
+
+			foreach(var reward in gamePlayer.QuestRewards)
+			{
+				inputPlayer.Quests.Add(new QuestData()
+				{
+					RewardCardId = reward.Info.LatestCardId ?? "",
+					RewardScriptDataNum1 = reward.GetTag(GameTag.TAG_SCRIPT_DATA_NUM_1),
+					RewardScriptDataNum2 = reward.GetTag(GameTag.TAG_SCRIPT_DATA_NUM_2)
+				});
+			}
+
+			foreach(var trinket in gamePlayer.Trinkets)
+			{
+				inputPlayer.Trinkets.Add(GetTrinketFromEntity(simulator.TrinketFactory, friendly, trinket));
+			}
+
+			foreach(var objective in gamePlayer.Objectives)
+			{
+				//TODO: [Duos] Check if friendly translates to player correctly
+				inputPlayer.Objectives.Add(GetObjectiveFromEntity(simulator.ObjectiveFactory, friendly, objective));
+			}
+
+			var playerSide = GetOrderedMinions(gamePlayer.Board)
+				.Where(e => e.IsControlledBy(gamePlayer.Id))
+				.Select(e => GetMinionFromEntity(simulator, friendly, e, GetAttachedEntities(e.Id)));
+			foreach(var m in playerSide)
+				inputPlayer.Side.Add(m);
+
+			if(friendly)
+			{
+				inputPlayer.SetSecrets(gamePlayer.Secrets.Select(x => (int?)x.Card.DbfId).ToList());
+
+				foreach(var e in gamePlayer.Hand)
+				{
+					if(e.IsMinion)
+					{
+						var minionEntity = new MinionCardEntity(GetMinionFromEntity(simulator, true, e, GetAttachedEntities(e.Id)), null, simulator)
+						{
+							CanSummon = !e.HasTag(GameTag.LITERALLY_UNPLAYABLE),
+						};
+						inputPlayer.Hand.Add(minionEntity);
+					}
+					else if(e.CardId == NonCollectible.Neutral.BloodGem1)
+						inputPlayer.Hand.Add(new BloodGem(null, simulator));
+					else if(e.IsSpell)
+						inputPlayer.Hand.Add(new SpellCardEntity(null, simulator));
+					else
+						inputPlayer.Hand.Add(new CardEntity(e.CardId ?? "", null, simulator)); // Not Unknown
+				}
+			}
+			else
+			{
+				var secrets = gamePlayer.Secrets.ToList();
+				_opponentSecrets = secrets;
+				inputPlayer.SetSecrets(
+					secrets
+						.Select(x => !string.IsNullOrEmpty(x.CardId) ? (int?)x.Card.DbfId : null)
+						.Distinct(new SecretDbfIdComparer())
+						.ToList()
+				);
+
+				_opponentHand = gamePlayer.Hand.ToList();
+				inputPlayer.Hand.Clear();
+				inputPlayer.Hand.AddRange(GetOpponentHandEntities(simulator));
+			}
+
+			var playerAttached = GetAttachedEntities(playerEntity.Id).ToList();
+			var pEternalLegion = playerAttached.FirstOrDefault(x => x.CardId == NonCollectible.Neutral.EternalKnight_EternalKnightPlayerEnchantDnt);
+			if(pEternalLegion != null)
+				inputPlayer.EternalKnightCounter = pEternalLegion.GetTag(GameTag.TAG_SCRIPT_DATA_NUM_1);
+			var pUndeadBonus = playerAttached.FirstOrDefault(x => x.CardId == NonCollectible.Neutral.NerubianDeathswarmer_UndeadBonusAttackPlayerEnchantDnt);
+			if(pUndeadBonus != null)
+				inputPlayer.UndeadAttackBonus = pUndeadBonus.GetTag(GameTag.TAG_SCRIPT_DATA_NUM_1);
+			var pBeastBonus = playerAttached.FirstOrDefault(x => x.CardId == NonCollectible.Neutral.TimewarpedGoldrinn_TimewarpedGoldrinnPlayerEnchantDnt);
+			if(pBeastBonus != null)
+			{
+				inputPlayer.BeastAttackBonus = pBeastBonus.GetTag(GameTag.TAG_SCRIPT_DATA_NUM_1);
+				inputPlayer.BeastHealthBonus = pBeastBonus.GetTag(GameTag.TAG_SCRIPT_DATA_NUM_2);
+				Log.Info($"pBeastAttack={inputPlayer.BeastAttackBonus}, pBeastHealth={inputPlayer.BeastHealthBonus}, friendly={friendly}");
+			}
+			var pAncestralAutomaton = playerAttached.FirstOrDefault(x => x.CardId == NonCollectible.Neutral.AncestralAutomaton_AncestralAutomatonPlayerEnchantDnt);
+			if(pAncestralAutomaton != null)
+				inputPlayer.AncestralAutomatonCounter = pAncestralAutomaton.GetTag(GameTag.TAG_SCRIPT_DATA_NUM_1);
+			var pBeetle = playerAttached.FirstOrDefault(x => x.CardId == NonCollectible.Neutral.RunedProgenitor_BeetleArmyPlayerEnchantDnt);
+			if(pBeetle != null)
+			{
+				inputPlayer.BeetlesAtkBuff = pBeetle.GetTag(GameTag.TAG_SCRIPT_DATA_NUM_1);
+				inputPlayer.BeetlesHealthBuff = pBeetle.GetTag(GameTag.TAG_SCRIPT_DATA_NUM_2);
+			}
+
+			inputPlayer.ElementalPlayCounter = playerEntity.GetTag((GameTag)2878);
+
+			Log.Info($"pEternal={inputPlayer.EternalKnightCounter}, pUndead={inputPlayer.UndeadAttackBonus}, pElemental={inputPlayer.ElementalPlayCounter}, friendly={friendly}");
+
+			inputPlayer.PiratesSummonCounter = playerEntity.GetTag((GameTag)2358);
+
+			inputPlayer.ResourcesSpentThisGame = playerEntity.GetTag(GameTag.NUM_RESOURCES_SPENT_THIS_GAME);
+
+			inputPlayer.BeastsSummonCounter = playerEntity.GetTag((GameTag)3962);
+
+			inputPlayer.FriendlyMinionsDeadLastCombatCounter = playerEntity.GetTag((GameTag)2717);
+
+			inputPlayer.BattlecryCounter = playerEntity.GetTag((GameTag)3236);
+
+			Log.Info($"pPirates={inputPlayer.PiratesSummonCounter}, pBeasts={inputPlayer.BeastsSummonCounter}, pDeadLastCombat={inputPlayer.FriendlyMinionsDeadLastCombatCounter}, pBattlecry={inputPlayer.BattlecryCounter}, friendly={friendly}");
+
+			inputPlayer.BloodGemAtkBuff = playerEntity.GetTag(GameTag.BACON_BLOODGEMBUFFATKVALUE);
+			inputPlayer.BloodGemHealthBuff =playerEntity.GetTag(GameTag.BACON_BLOODGEMBUFFHEALTHVALUE);
+
+			Log.Info($"pBloodGem=+{inputPlayer.BloodGemAtkBuff}/+{inputPlayer.BloodGemHealthBuff}, friendly={friendly}");
+		}
+
+
+		private void SnapshotBoardState(int turn)
+		{
+			DebugLog("Snapshotting board state...");
+			LastAttackingHero = null;
+			var simulator = new Simulator();
+			var input = new Input();
+
+			if(_game.GameEntity == null)
+			{
+				DebugLog("GameEntity could not be found. Exiting.");
+				return;
+			}
+
+			input.availableRaces = BattlegroundsUtils.GetAvailableRaces(_currentGameId).ToList();
+			if(_game.GameEntity.GetTag(GameTag.BACON_COMBAT_DAMAGE_CAP_ENABLED) > 0)
+				input.DamageCap = _game.GameEntity.GetTag(GameTag.BACON_COMBAT_DAMAGE_CAP);
+
+			try
+			{
+				if(_input == null)
+				{
+					SetupInputPlayer(simulator, _game.Player, input.Player, _game.PlayerEntity, true);
+					SetupInputPlayer(simulator, _game.Opponent, input.Opponent, _game.OpponentEntity, false);
+					DuosInputPlayer = input.Player;
+					DuosInputOpponent = input.Opponent;
+
+					DuosInputPlayerTeammate = null;
+					DuosInputOpponentTeammate = null;
+				}
+				else
+				{
+					if(_game.DuosWasPlayerHeroModified && DuosInputPlayerTeammate == null && input.PlayerTeammate != null)
+					{
+						SetupInputPlayer(simulator, _game.Player, input.PlayerTeammate, _game.PlayerEntity, true);
+						DuosInputPlayerTeammate = input.PlayerTeammate;
+					}
+					if(_game.DuosWasOpponentHeroModified && DuosInputOpponentTeammate == null && input.OpponentTeammate != null)
+					{
+						SetupInputPlayer(simulator, _game.Opponent, input.OpponentTeammate, _game.OpponentEntity, false);
+						DuosInputOpponentTeammate = input.OpponentTeammate;
+					}
+				}
+
+				if(_game.IsBattlegroundsDuosMatch)
+				{
+					input.isDuos = true;
+					input.Player = DuosInputPlayer;
+					input.Opponent = DuosInputOpponent;
+					input.PlayerTeammate = DuosInputPlayerTeammate ?? input.PlayerTeammate;
+					input.OpponentTeammate = DuosInputOpponentTeammate ?? input.OpponentTeammate;
+				}
+			} catch(Exception e)
+			{
+				DebugLog(e.ToString());
+				return;
+			}
+
+			var anomalyDbfId = BattlegroundsUtils.GetBattlegroundsAnomalyDbfId(_game.GameEntity);
+			var anomalyCardId = anomalyDbfId.HasValue ? Database.GetCardFromDbfId(anomalyDbfId.Value, false)?.Id : null;
+			if(anomalyCardId != null)
+				input.Anomaly = simulator.AnomalyFactory.Create(anomalyCardId);
+
+			input.SetTurn(turn);
+
+			_input = input;
+			_turn = turn;
+
+			DebugLog("Successfully snapshotted board state");
+		}
+
+		private int _reRunCount;
+
+		private Task TryRerun()
+		{
+			if(_reRunCount++ <= 10)
+			{
+				DebugLog($"Input changed, re-running simulation! (#{_reRunCount})");
+				if(ShouldRun())
+				{
+					var expandAfterError = ErrorState == BobsBuddyErrorState.None && Config.Instance.ShowBobsBuddyDuringCombat;
+					ErrorState = BobsBuddyErrorState.None;
+					BobsBuddyDisplay.SetErrorState(BobsBuddyErrorState.None, null, BobsBuddyDisplay.ResultsPanelExpanded || expandAfterError);
+					Output = null;
+					return RunAndDisplaySimulationAsync();
+				}
+			}
+			else
+			{
+				DebugLog("Input changed, but the simulation already re-ran ten times");
+			}
+
+			return Task.CompletedTask;
+		}
+
+		internal async void UpdateOpponentHand(Entity entity, Entity copy)
+		{
+			if(_input == null || State != BobsBuddyState.Combat)
+				return;
+
+			_opponentHandMap[entity] = copy;
+
+			// Wait for attached entities to be logged. This should happen at the exact same timestamp.
+			//await _game.GameTime.WaitForDuration(1);
+
+			var entities = GetOpponentHandEntities(new Simulator()).ToList();
+			if(entities.Count(x => x is MinionCardEntity) <= _input.Opponent.Hand.Count(x => x is MinionCardEntity))
+				return;
+
+			_input.Opponent.Hand.Clear();
+			_input.Opponent.Hand.AddRange(entities);
+
+			await TryRerun();
+		}
+
+		internal async void UpdateOpponentSecret(Entity entity)
+		{
+			if(_input == null || State != BobsBuddyState.Combat ||_game.IsBattlegroundsDuosMatch)
+				return;
+
+			_input.Opponent.SetSecrets(
+				_opponentSecrets
+					.Select(x => !string.IsNullOrEmpty(x.CardId) ? (int?)x.Card.DbfId : null)
+					.Distinct(new SecretDbfIdComparer())
+					.ToList()
+			);
+
+			await TryRerun();
+		}
+
+		internal async void UpdateOpponentHeroPower(Entity attachedEntity)
+		{
+			if(_input == null || State != BobsBuddyState.Combat)
+				return;
+
+			var tavishLockAndLoad = _input.Opponent.HeroPowers.FirstOrDefault(hp => hp.CardId == NonCollectible.Neutral.TavishStormpike_LockAndLoad);
+
+			if(tavishLockAndLoad == null)
+				return;
+
+			tavishLockAndLoad.AttachedMinion = GetMinionFromEntity(new Simulator(), false, attachedEntity,
+				GetAttachedEntities(attachedEntity.Id));
+
+			await TryRerun();
+		}
+
+		internal async void UpdateMinionEnchantment(Entity enchantmentEntity, int attachedToEntityId, bool isPlayerMinion)
+		{
+			if(_input == null || State != BobsBuddyState.Combat)
+				return;
+
+			var targetPlayer = isPlayerMinion ? _input.Player : _input.Opponent;
+			var minion = targetPlayer.Side.FirstOrDefault(m => m.game_id == attachedToEntityId);
+
+			if(minion == null)
+				return;
+
+			// Attach enchant to the minion
+			if(enchantmentEntity.Card.TypeEnum == CardType.ENCHANTMENT && enchantmentEntity.CardId != null)
+			{
+				var enchantment = new Simulator().EnchantmentFactory.Create(enchantmentEntity.CardId, minion.ControlledByPlayer);
+				if(enchantment != null)
+				{
+					enchantment.ScriptDataNum1 = enchantmentEntity.GetTag(GameTag.TAG_SCRIPT_DATA_NUM_1);
+					enchantment.ScriptDataNum2 = enchantmentEntity.GetTag(GameTag.TAG_SCRIPT_DATA_NUM_2);
+					minion.AttachEnchantment(enchantment);
+				}
+			}
+
+			await TryRerun();
+		}
+
+		internal async void UpdateNelliesShipEnchantment(int[] cardDbfids, int attachedToEntityId, bool isPlayerMinion)
+		{
+			if(_input == null || State != BobsBuddyState.Combat)
+				return;
+
+			var targetPlayer = isPlayerMinion ? _input.Player : _input.Opponent;
+			var minion = targetPlayer.Side.FirstOrDefault(m => m.game_id == attachedToEntityId);
+
+			if(minion == null)
+				return;
+
+			var enchantment = new Simulator().EnchantmentFactory.Create(TimewarpedNelliesShipEnchantment.CardId, minion.ControlledByPlayer);
+			if(enchantment != null)
+			{
+				enchantment.ScriptDataNum1 = cardDbfids.ElementAtOrDefault(0);
+				enchantment.ScriptDataNum2 = cardDbfids.ElementAtOrDefault(1);
+				minion.AttachEnchantment(enchantment);
+			}
+
+			await TryRerun();
+		}
+
+		private IEnumerable<CardEntity> GetOpponentHandEntities(Simulator simulator)
+		{
+			foreach(var _e in _opponentHand)
+			{
+				var e = _opponentHandMap.TryGetValue(_e, out var copy) ? copy : _e;
+				if(e.IsMinion)
+				{
+					var attached = GetAttachedEntities(e.Id);
+					yield return new MinionCardEntity(GetMinionFromEntity(simulator, false, e, attached), null, simulator)
+					{
+						CanSummon = !e.HasTag(GameTag.LITERALLY_UNPLAYABLE)
+					};
+				}
+				else if(e.CardId == NonCollectible.Neutral.BloodGem1)
+					yield return new BloodGem(null, simulator);
+				else if(e.IsSpell)
+					yield return new SpellCardEntity(null, simulator);
+				else if(!string.IsNullOrEmpty(e.CardId))
+					yield return new CardEntity(e.CardId ?? "", null, simulator); // Not Unknown
+				else
+					yield return new UnknownCardEntity(null, simulator);
+			}
+		}
+
+		private IEnumerable<Entity> GetAttachedEntities(int entityId)
+			=> _game.Entities.Values
+				.Where(x => x.IsAttachedTo(entityId) && (x.IsInPlay || x.IsInSetAside || x.IsInGraveyard))
+				.Select(x => x.Clone());
+
+		private async Task<Output?> RunSimulation()
+		{
+			DebugLog("Running simulations...");
+			if(_input == null)
+			{
+				DebugLog("No input. Exiting.");
+				return null;
+			}
+
+			try
+			{
+				DebugLog("----- Simulation Input -----");
+				if(_input.Player.HeroPowers.Any())
+				{
+					DebugLog(
+						$"Player: heroPower={_input.Player.HeroPowers[0].CardId}, used={_input.Player.HeroPowers[0].IsActivated}, data={_input.Player.HeroPowers[0].Data}");
+					if(_input.Player.HeroPowers.Count > 1)
+						DebugLog(
+							$"Player: extraHeroPower={_input.Player.HeroPowers[1].CardId}, used={_input.Player.HeroPowers[1].IsActivated}, data={_input.Player.HeroPowers[1].Data}");
+				}
+
+				DebugLog($"Hand: {string.Join(", ",_input.Player.Hand.Select(x => x.ToString()))}");
+
+				foreach(var minion in _input.Player.Side)
+					DebugLog(minion.ToString());
+
+				foreach(var quest in _input.Player.Quests)
+					DebugLog($"[{quest.QuestCardId} ({quest.QuestProgress}/{quest.QuestProgressTotal}): {quest.RewardCardId}, {quest.RewardScriptDataNum1}, {quest.RewardScriptDataNum2}]");
+
+				DebugLog("---");
+				if (_input.Opponent.HeroPowers.Any())
+				{
+					DebugLog($"Opponent: heroPower={_input.Opponent.HeroPowers[0].CardId}, used={_input.Opponent.HeroPowers[0].IsActivated}, data={_input.Opponent.HeroPowers[0].Data}");
+					if (_input.Opponent.HeroPowers.Count > 1)
+					{
+						DebugLog($"Opponent: extraHeroPower={_input.Opponent.HeroPowers[1].CardId}, used={_input.Opponent.HeroPowers[1].IsActivated}, data={_input.Opponent.HeroPowers[1].Data}");
+					}
+				}
+
+				DebugLog($"Hand: {string.Join(", ",_input.Opponent.Hand.Select(x => x.ToString()))}");
+				foreach(var minion in _input.Opponent.Side)
+					DebugLog(minion.ToString());
+
+				foreach(var quest in _input.Opponent.Quests)
+					DebugLog($"[{quest.QuestCardId} ({quest.QuestProgress}/{quest.QuestProgressTotal}): {quest.RewardCardId}, {quest.RewardScriptDataNum1}, {quest.RewardScriptDataNum2}]");
+
+				if(_input.isDuos)
+				{
+					DebugLog("---");
+					if(_input.PlayerTeammate != null)
+					{
+						DebugLog("---");
+						if(_input.PlayerTeammate.HeroPowers.Any())
+						{
+							DebugLog("PlayerTeammate: heroPower=" + _input.PlayerTeammate.HeroPowers[0].CardId
+							                                      + ", used="
+							                                      + _input.PlayerTeammate.HeroPowers[0].IsActivated
+							                                      + ", data="
+							                                      + _input.PlayerTeammate.HeroPowers[0].Data);
+							if(_input.PlayerTeammate.HeroPowers.Count > 1)
+								DebugLog("PlayerTeammate: extraHeroPower=" + _input.PlayerTeammate.HeroPowers[1].CardId
+								                                           + ", used="
+								                                           + _input.PlayerTeammate.HeroPowers[1]
+									                                           .IsActivated + ", data="
+								                                           + _input.PlayerTeammate.HeroPowers[1].Data);
+						}
+
+						DebugLog("Hand: " + string.Join(", ", _input.PlayerTeammate.Hand.Select(x => x.ToString())));
+						foreach(var minion in _input.PlayerTeammate.Side)
+							DebugLog(minion.ToString());
+
+						foreach(var quest in _input.PlayerTeammate.Quests)
+							DebugLog(
+								$"[{quest.QuestCardId} ({quest.QuestProgress}/{quest.QuestProgressTotal}): {quest.RewardCardId}, {quest.RewardScriptDataNum1}, {quest.RewardScriptDataNum2}]");
+					}
+					else
+					{
+						DebugLog("PlayerTeammate: null");
+					}
+
+					if(_input.OpponentTeammate != null)
+					{
+						DebugLog("---");
+						if(_input.OpponentTeammate.HeroPowers.Any())
+						{
+							DebugLog("OpponentTeammate: heroPower=" + _input.OpponentTeammate.HeroPowers[0].CardId
+							                                        + ", used="
+							                                        + _input.OpponentTeammate.HeroPowers[0].IsActivated
+							                                        + ", data="
+							                                        + _input.OpponentTeammate.HeroPowers[0].Data);
+							if(_input.OpponentTeammate.HeroPowers.Count > 1)
+								DebugLog("OpponentTeammate: extraHeroPower="
+								         + _input.OpponentTeammate.HeroPowers[1].CardId + ", used="
+								         + _input.OpponentTeammate.HeroPowers[1].IsActivated + ", data="
+								         + _input.OpponentTeammate.HeroPowers[1].Data);
+						}
+
+						DebugLog("Hand: " + string.Join(", ", _input.OpponentTeammate.Hand.Select(x => x.ToString())));
+						foreach(var minion in _input.OpponentTeammate.Side)
+							DebugLog(minion.ToString());
+
+						foreach(var quest in _input.OpponentTeammate.Quests)
+							DebugLog(
+								$"[{quest.QuestCardId} ({quest.QuestProgress}/{quest.QuestProgressTotal}): {quest.RewardCardId}, {quest.RewardScriptDataNum1}, {quest.RewardScriptDataNum2}]");
+					}
+					else
+					{
+						DebugLog("OpponentTeammate: null");
+					}
+				}
+
+				DebugLog("---");
+
+				if(_input.Player.Secrets.Any())
+				{
+					DebugLog("Detected the following player S.");
+					foreach(var s in _input.Player.Secrets)
+						DebugLog(s.ToString());
+				}
+
+				if(_input.Opponent.Secrets.Any())
+				{
+					DebugLog("Detected the following opponent S.");
+					foreach(var s in _input.Opponent.Secrets)
+						DebugLog(s.ToString());
+				}
+
+				if(_input.isDuos) {
+					if(_input.OpponentTeammate != null && _input.OpponentTeammate.Secrets.Any())
+					{
+						DebugLog("Detected the following opponent teammate S.");
+						foreach(var s in _input.OpponentTeammate.Secrets)
+							DebugLog(s.ToString());
+					}
+
+					if(_input.PlayerTeammate != null && _input.PlayerTeammate.Secrets.Any())
+					{
+						DebugLog("Detected the following player teammate S.");
+						foreach(var s in _input.PlayerTeammate.Secrets)
+							DebugLog(s.ToString());
+					}
+				}
+
+				DebugLog("----- End of Input -----");
+
+				DebugLog($"Running simulations with MaxIterations={Iterations} and ThreadCount={ThreadCount}...");
+
+				var start = DateTime.Now;
+
+				var timeAlloted = MaxTime;
+
+				bool IsLeapfroggerCombo(IEnumerable<Minion>? side)
+				{
+					if(side == null)
+						return false;
+					var list = side.ToList();
+					return list.Count() >= 3 && list.Any(x => x.CardID == NonCollectible.Neutral.Leapfrogger);
+				}
+
+				if(
+					IsLeapfroggerCombo(_input.Player.Side) ||
+					IsLeapfroggerCombo(_input.PlayerTeammate?.Side) ||
+					IsLeapfroggerCombo(_input.Opponent.Side) ||
+					IsLeapfroggerCombo(_input.OpponentTeammate?.Side)
+				)
+				{
+					timeAlloted = MaxTimeForLeapfrogger;
+				}
+				else if(_input.Player.Side.Count >= 6 || _input.Opponent.Side.Count >= 6)
+				{
+					timeAlloted = MaxTimeForComplexBoards;
+				}
+				Output = await new SimulationRunner().SimulateMultiThreaded(_input, Iterations, ThreadCount, timeAlloted);
+				DoNotReport = false;
+
+				DebugLog("----- Simulation Output -----");
+				DebugLog($"Duration={(DateTime.Now - start).TotalMilliseconds}ms, " +
+					$"ExitCondition={Output.myExitCondition}, " +
+					$"Iterations={Output.simulationCount}");
+				DebugLog($"WinRate={Output.winRate * 100}% " +
+					$"(Lethal={Output.theirDeathRate * 100}%), " +
+					$"TieRate={Output.tieRate * 100}%, " +
+					$"LossRate={Output.lossRate * 100}% " +
+					$"(Lethal={Output.myDeathRate * 100}%)");
+				DebugLog("----- End of Output -----");
+
+				return Output;
+			}
+			catch(AggregateException aggregateEx)
+			{
+				if(aggregateEx.InnerExceptions.FirstOrDefault(x => x is UnsupportedInteractionException) is not UnsupportedInteractionException ex)
+					throw;
+				DebugLog($"Unsupported interaction: {ex.Entity?.ToString()}: {ex.Message}");
+				Log.Error(ex);
+				var cardName = Database.GetCardFromId(ex.Entity?.CardID)?.LocalizedName;
+				var message = (cardName != null ? $"{cardName}: " : "") + ex.Message;
+				BobsBuddyDisplay.SetErrorState(BobsBuddyErrorState.UnsupportedInteraction, message);
+				if(ReportErrors)
+					Sentry.CaptureBobsBuddyException(ex, _input, _turn, _game.IsBattlegroundsDuosMatch);
+				Influx.OnBobsBuddyUnsupportedInteraction(ex.Entity?.CardID, message, _turn, _game.IsBattlegroundsDuosMatch);
+				Output = null;
+				return null;
+			}
+			catch(Exception e)
+			{
+				DebugLog(e.ToString());
+				Log.Error(e);
+				if(ReportErrors)
+					Sentry.CaptureBobsBuddyException(e, _input, _turn, _game.IsBattlegroundsDuosMatch);
+				Output = null;
+				return null;
+			}
+		}
+
+		public void HandleNewAttackingEntity(Entity newAttacker)
+		{
+			if(newAttacker.IsHero)
+			{
+				LastAttackingHero = newAttacker;
+				LastAttackingHeroAttack = newAttacker.Attack;
+			}
+		}
+
+		private int GetLastCombatDamageDealt()
+		{
+			if(LastAttackingHero != null)
+				return LastAttackingHeroAttack;
+			return 0;
+		}
+
+		private CombatResult GetLastCombatResult()
+		{
+			if(LastAttackingHero == null)
+				return CombatResult.Tie;
+			if(LastAttackingHero.IsControlledBy(_game.Player.Id))
+				return CombatResult.Win;
+			else
+				return CombatResult.Loss;
+		}
+
+		private LethalResult GetLastLethalResult()
+		{
+			if(_defendingHero == null || _attackingHero == null)
+				return LethalResult.NoOneDied;
+			var totalDefenderHealth = _defendingHero.Health + _defendingHero.GetTag(GameTag.ARMOR);
+			if(_attackingHero.Attack >= totalDefenderHealth)
+			{
+				if(_attackingHero.IsControlledBy(_game.Player.Id))
+					return LethalResult.OpponentDied;
+				else
+					return LethalResult.FriendlyDied;
+			}
+			return LethalResult.NoOneDied;
+		}
+
+		private async Task ValidateSimulationResultAsync()
+		{
+			DebugLog("Validating results...");
+			if(Output == null)
+			{
+				DebugLog("Output is null. Exiting");
+				return;
+			}
+
+			if(DoNotReport)
+			{
+				DebugLog("Output was invalidated. Exiting");
+				return;
+			}
+
+			if(Output.simulationCount < MinimumSimulationsToReportSentry)
+			{
+				DebugLog("Did not complete enough simulations to report terminal cases. Exiting.");
+				return;
+			}
+
+			var metricSampling = Remote.Config.Data?.BobsBuddy?.MetricSampling ?? 0;
+
+			DebugLog($"metricSampling={metricSampling}, reportErrors={ReportErrors}");
+
+			if(!ReportErrors && metricSampling == 0)
+			{
+				DebugLog("Nothing to report. Exiting.");
+				return;
+			}
+
+			//We delay checking the combat results because the tag changes can sometimes be read by the parser with a bit of delay after they're printed in the log.
+			//Without this delay they can occasionally be missed.
+
+			await Task.Delay(50);
+			var result = GetLastCombatResult();
+			var lethalResult = GetLastLethalResult();
+
+			DebugLog($"result={result}, lethalResult={lethalResult}");
+
+			if(lethalResult == LethalResult.FriendlyDied && (_game.CurrentGameStats?.WasConceded ?? false))
+			{
+				DebugLog($"Game was conceded. Not reporting.");
+				return;
+			}
+
+			var terminalCase = false;
+
+			if (IsIncorrectCombatResult(result))
+			{
+				terminalCase = true;
+				if (ReportErrors && metricSampling > 0 && _rnd.NextDouble() < metricSampling)
+					AlertWithLastInputOutput(result.ToString());
+			}
+
+			if(IsIncorrectLethalResult(lethalResult) && !OpposingKelThuzadDied(lethalResult))
+			{
+				// There should never be relevant lethals this early in the game.
+				// These missed lethals are likely caused by some bug.
+				if(_turn <= 5)
+				{
+					DebugLog($"There should not be missed lethals on turn ${_turn}, this is probably a bug. This won't be reported.");
+					return;
+				}
+
+				terminalCase = true;
+				if(ReportErrors && metricSampling > 0 && _rnd.NextDouble() < metricSampling)
+					AlertWithLastInputOutput(lethalResult.ToString());
+			}
+
+			Influx.OnBobsBuddySimulationCompleted(
+				result, Output, _turn, _input?.Anomaly, terminalCase,
+				isDuos:_game.IsBattlegroundsDuosMatch, isOpposingAkazamzarak: IsOpposingAkazamzarak()
+			);
+
+			if(terminalCase)
+				Core.Game.Metrics.IncrementBobsBuddyTerminalCase();
+		}
+
+		private bool IsIncorrectCombatResult(CombatResult result)
+			=> result == CombatResult.Tie && Output?.tieRate == 0
+			|| result == CombatResult.Win && Output?.winRate == 0
+			|| result == CombatResult.Loss && Output?.lossRate == 0;
+
+		private bool IsIncorrectLethalResult(LethalResult result)
+			=> result == LethalResult.FriendlyDied && Output?.myDeathRate == 0
+			|| result == LethalResult.OpponentDied && Output?.theirDeathRate == 0;
+
+		private bool OpposingKelThuzadDied(LethalResult result)
+			=> result == LethalResult.OpponentDied && _input != null && (_input?.OpponentTeammate?.HeroPowers.Any(hp => hp.CardId == HeroPowerIds.KelThuzad) ?? false);
+
+		private bool IsOpposingAkazamzarak()
+			=> (_input?.Opponent.HeroPowers.Any(hp => hp.CardId == HeroPowerIds.Azamarak) ?? false)
+			   || (_input?.OpponentTeammate?.HeroPowers.Any(hp => hp.CardId == HeroPowerIds.Azamarak) ?? false);
+
+		private void AlertWithLastInputOutput(string result)
+		{
+			DebugLog($"Queueing alert... (valid input: {_input != null})");
+			if(_input != null && Output != null)
+				Sentry.QueueBobsBuddyTerminalCase(
+					_input, Output, result, _turn, _game.CurrentRegion,
+					isDuos: _game.IsBattlegroundsDuosMatch, isOpposingAkazamzarak: IsOpposingAkazamzarak()
+				);
+		}
+
+		/**
+		 * A comparer that keeps unknown secrets (null) and de-duplicates dbf ids otherwise.
+		 * For example { 1, null, 3, 3, null} will be deduplicated to {1, null, 3, null}.
+		 */
+		private class SecretDbfIdComparer : IEqualityComparer<int?>
+		{
+			public bool Equals(int? x, int? y)
+			{
+				if (x == null || y == null)
+				{
+					return false;
+				}
+
+				return x == y;
+			}
+
+			public int GetHashCode(int? obj)
+			{
+				if (obj == null)
+				{
+					return 0;
+				}
+				return obj.GetHashCode();
+			}
+		}
+	}
+}
